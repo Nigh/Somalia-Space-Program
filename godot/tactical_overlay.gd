@@ -34,7 +34,7 @@ func _ready() -> void:
 		button.position = Vector2(350 + index * 42, 30)
 		button.size = Vector2(42, 48)
 		button.toggle_mode = true
-		button.focus_mode = Control.FOCUS_ALL
+		button.focus_mode = Control.FOCUS_NONE
 		button.tooltip_text = "%d: %s" % [index + 1, game.WEAPONS.keys()[index].to_upper()]
 		for state in ["normal", "hover", "pressed", "hover_pressed", "focus"]:
 			var style := StyleBoxFlat.new()
@@ -144,6 +144,8 @@ func edge_position(point: Vector2) -> Vector2:
 func _draw() -> void:
 	if not is_instance_valid(game.player):
 		return
+	if game.player.hit_time > 0:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(HOSTILE, game.player.hit_time * 3), false, 12)
 	var screen := Rect2(Vector2(24, 24), size - Vector2(48, 48))
 	var bearing_labels: Array[Rect2] = []
 	if game.camera.zoom.x < 0.35:
@@ -156,13 +158,13 @@ func _draw() -> void:
 			continue
 		var at := screen_position(ship.global_position)
 		var color := Color("617c89") if ship.network_offline else HOSTILE
-		var name_prefix := "COMMAND " if ship == game.command_ship else "OFFLINE " if ship.network_offline else ""
+		var name_prefix := "GEN " if ship == game.generator else "COMMAND " if ship == game.command_ship else "OFFLINE " if ship.network_offline else ""
 		if ship.sentry and not ship.network_offline:
 			var radius: float = ship.ir_radius if game.stage == "Sensors & Stealth" else ship.fire_range
 			draw_arc(at, radius * game.camera.zoom.x, 0, TAU, 128, Color("ffae6944") if game.stage == "Sensors & Stealth" else Color("ff735c66"), 1.0, true)
 		if screen.has_point(at):
 			draw_rect(Rect2(at - Vector2(10, 10), Vector2(20, 20)), color, false, 1.5)
-			if ship.sentry or ship == game.command_ship:
+			if ship.sentry or ship == game.command_ship or ship == game.generator:
 				draw_string(font, at + Vector2(15, 5), "%s%dm" % [name_prefix, roundi(game.offset_to(game.player.position, ship.position).length())], HORIZONTAL_ALIGNMENT_LEFT, -1, 14, color)
 		else:
 			var edge := edge_position(at)
@@ -177,6 +179,13 @@ func _draw() -> void:
 					label.y = previous.end.y + 16.0 if at.y < size.y * 0.5 else previous.position.y - 6.0
 			bearing_labels.append(Rect2(label - Vector2(0, 14), label_size))
 			draw_string(font, label, text, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, color)
+	if game.extraction_active():
+		var target := screen_position(game.extraction)
+		var beacon := edge_position(target)
+		var distance: float = game.player.position.distance_to(game.extraction)
+		if distance > 150:
+			draw_arc(beacon, 9, 0, TAU, 4, FRIEND, 2, true)
+			draw_string(font, beacon + Vector2(-24, 28), "%dm" % roundi(distance), HORIZONTAL_ALIGNMENT_LEFT, -1, 14, FRIEND)
 	if game.player.jump_charging and game.state == "playing":
 		var at := screen_position(game.player.global_position) + Vector2(-58, 42)
 		draw_rect(Rect2(at - Vector2(4, 4), Vector2(124, 31)), Color("081622e8"))
@@ -247,11 +256,21 @@ func _draw_minimap() -> void:
 			minimap.draw_colored_polygon(PackedVector2Array([at + direction * 6, at - direction * 4 + direction.orthogonal() * 4, at - direction * 4 - direction.orthogonal() * 4]), FRIEND)
 		else:
 			minimap.draw_circle(at, 3.0, Color("617c89") if ship.network_offline else HOSTILE)
+	if game.extraction_active():
+		minimap.draw_arc(map_position(game.extraction), 6, 0, TAU, 4, FRIEND, 2, true)
 	for shot in game.projectiles:
 		if is_instance_valid(shot) and not shot.is_queued_for_deletion() and shot.kind == "torpedo":
 			var at := map_position(shot.global_position)
 			if area.has_point(at):
 				minimap.draw_line(at - shot.velocity.normalized() * 4, at + shot.velocity.normalized() * 4, TORPEDO, 2.0, true)
+
+
+func _ability_status(module: String, cooldown: float, cost: float) -> String:
+	if cooldown > 0.0:
+		return "%.1fs" % cooldown
+	if not game.player.module_ready(module):
+		return "OFF"
+	return "OK" if game.player.energy >= cost else "LOW"
 
 
 func _draw_status() -> void:
@@ -266,8 +285,18 @@ func _draw_status() -> void:
 	if game.player.weapon == "torpedo":
 		weapon_name = "%s TORPEDO" % game.player.torpedo_type.to_upper()
 	status_panel.draw_string(font, Vector2(350, 20), weapon_name, HORIZONTAL_ALIGNMENT_LEFT, 248, 14, FRIEND)
-	var condition := "OVERHEATED" if game.player.overheated.has(game.player.weapon) else "LOW POWER" if game.player.energy < 25.0 else "READY"
-	if game.player.emp_timer > 0.0 or game.player.disabled.has("weapons"):
+	var emp := _ability_status("emp", game.player.emp_cooldown, game.EMP_COST)
+	var blink := _ability_status("blink", game.player.blink_cooldown, game.BLINK_COST)
+	var utilities := "EMP %s   BLINK %s" % [emp, blink]
+	status_panel.draw_string(font, Vector2(462, 100), utilities, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color("a7bfca"))
+	var minimum_power := game.HEAVY_TORPEDO.cost as float if game.player.weapon == "torpedo" and game.player.torpedo_type == "heavy" else 25.0
+	var condition := "LOW POWER" if game.player.energy < minimum_power else "READY"
+	if game.player.overheated.has(game.player.weapon):
+		condition = "OVERHEATED"
+	var cooldown: float = game.player.cooldowns.get(game.player.weapon, 0.0)
+	if condition == "READY" and cooldown > 0.1:
+		condition = "RELOAD  %.1fs" % cooldown
+	if not game.player.module_ready("weapons"):
 		condition = "OFFLINE"
 	status_panel.draw_string(font, Vector2(350, 100), condition, HORIZONTAL_ALIGNMENT_LEFT, -1, 13, TORPEDO if condition != "READY" else FRIEND)
 
