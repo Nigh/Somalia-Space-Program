@@ -10,6 +10,21 @@ func run_checks() -> void:
 	var game: Node2D = load("res://main.tscn").instantiate()
 	root.add_child(game)
 	await process_frame
+	game.start_stage("Mission")
+	var escape := InputEventKey.new()
+	escape.keycode = KEY_ESCAPE
+	escape.pressed = true
+	root.push_input(escape)
+	assert(paused and game.pause_screen.visible, "Escape must pause without abandoning the stage")
+	var time_before: float = game.elapsed
+	await physics_frame
+	assert(game.elapsed == time_before, "pause must stop mission time")
+	escape.pressed = false
+	root.push_input(escape)
+	escape.pressed = true
+	root.push_input(escape)
+	await process_frame
+	assert(not paused and not game.pause_screen.visible, "Escape must resume")
 	for stage in game.STAGES:
 		game.start_stage(stage)
 		await process_frame
@@ -131,6 +146,12 @@ func run_checks() -> void:
 	assert(game.state == "playing", "jump must wait for the full five seconds")
 	game.advance_jump(0.1)
 	assert(game.state == "won", "mission must finish at extraction after combat")
+	assert(game.result_title.is_visible_in_tree(), "result title must be mounted")
+	var retry := InputEventKey.new()
+	retry.keycode = KEY_ENTER
+	retry.pressed = true
+	root.push_input(retry)
+	assert(game.state == "playing" and game.stage == "Mission" and game.elapsed == 0, "Enter must restart the finished stage")
 	game.start_stage("Warp Arena")
 	await process_frame
 	assert(game.offset_to(Vector2(1490, 0), Vector2(-1490, 0)).length() == 20.0, "wrap distance failed")

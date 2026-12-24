@@ -7,6 +7,8 @@ const TORPEDO_MAX_RANGE := 12000.0
 const FOLLOW_MIN_ZOOM := 0.45
 const FREE_MIN_ZOOM := 0.08
 const MAX_ZOOM := 1.6
+const EMP_COST := 28.0
+const BLINK_COST := 30.0
 const JUMP_DURATION := 5.0
 const STEALTH_RING_RADIUS := 1000.0
 const STEALTH_EXIT_RADIUS := 1350.0
@@ -49,6 +51,10 @@ var map_dragging := false
 var tactical_overlay: Control
 var view_button: Button
 var menu: Control
+var first_stage: Button
+var pause_screen: Control
+var resume: Button
+var elapsed := 0.0
 var hud: Control
 var test_panel: Control
 var message_label: Label
@@ -96,6 +102,7 @@ func show_menu() -> void:
 	state = "menu"
 	stage = ""
 	menu.visible = true
+	first_stage.grab_focus()
 	hud.visible = false
 	test_panel.visible = false
 	camera.position = Vector2.ZERO
@@ -104,6 +111,7 @@ func show_menu() -> void:
 
 func start_stage(selected: String) -> void:
 	_clear_world()
+	elapsed = 0.0
 	stage = selected
 	state = "playing"
 	wrap_enabled = selected == "Warp Arena"
@@ -198,6 +206,7 @@ func _spawn_ship(at: Vector2, is_player := false) -> CombatShip:
 
 
 func _clear_world() -> void:
+	_pause(false)
 	if is_instance_valid(result_tween):
 		result_tween.kill()
 	result_overlay.hide()
@@ -229,6 +238,7 @@ func _clear_world() -> void:
 func _physics_process(delta: float) -> void:
 	if state != "playing" or not is_instance_valid(player):
 		return
+	elapsed += delta
 	player.thrust_input = 1.0 if Input.is_key_pressed(KEY_W) else 0.0
 	player.turn_input = float(Input.is_key_pressed(KEY_D)) - float(Input.is_key_pressed(KEY_A))
 	player.brake_input = Input.is_key_pressed(KEY_S)
@@ -260,9 +270,6 @@ func _physics_process(delta: float) -> void:
 				a.queue_free()
 				b.queue_free()
 				break
-	if stage == "Mission" and _enemies_left() == 0 and player.global_position.distance_to(extraction) < 150.0:
-		if not player.jump_charging:
-			set_message("Extraction reached. Press SPACE to charge a 5s jump. Any input interrupts it.")
 	if stage == "Sensors & Stealth":
 		_update_stealth_objective()
 	_update_visibility()
@@ -275,6 +282,9 @@ func _process(delta: float) -> void:
 	for effect in effects:
 		effect.time -= delta
 	effects = effects.filter(func(effect: Dictionary) -> bool: return effect.time > 0.0)
+	if state == "menu":
+		menu.queue_redraw()
+		return
 	if state != "playing":
 		queue_redraw()
 		return
@@ -309,7 +319,15 @@ func _input(event: InputEvent) -> void:
 	if not event is InputEventKey or not event.pressed or event.echo:
 		return
 	if event.keycode == KEY_ESCAPE:
-		show_menu()
+		get_viewport().set_input_as_handled()
+		if state == "playing":
+			_pause(true)
+		elif state != "menu":
+			show_menu()
+		return
+	if state in ["won", "lost"] and event.keycode == KEY_ENTER and get_viewport().gui_get_focus_owner() == null:
+		get_viewport().set_input_as_handled()
+		start_stage(stage)
 		return
 	if state != "playing" or not is_instance_valid(player):
 		return
@@ -568,7 +586,7 @@ func _update_visibility() -> void:
 
 
 func _on_ship_destroyed(ship: CombatShip) -> void:
-	flash(ship.global_position, Color("ff8d64"), 100.0)
+	torpedo_blast(ship.global_position, 105.0, false)
 	play_sound("hit")
 	if ship == player:
 		_finish(false)
@@ -627,6 +645,10 @@ func _update_stealth_objective() -> void:
 	stealth_inside = inside
 
 
+func extraction_active() -> bool:
+	return stage == "Mission" and _enemies_left() == 0
+
+
 func _enemies_left() -> int:
 	var total := 0
 	for ship in ships:
@@ -647,7 +669,7 @@ func _finish(won: bool) -> void:
 	result_title.add_theme_color_override("font_color", Color("77e4e8") if won else Color("ff735c"))
 	result_title.scale = Vector2.ONE * 1.08
 	result_title.pivot_offset = result_title.size * 0.5
-	result_hint.text = "%s\n\nESC  /  RETURN TO MAIN MENU" % stage.to_upper()
+	result_hint.text = "%s    /    %02d:%02d" % [stage.to_upper(), int(elapsed) / 60, int(elapsed) % 60]
 	result_tween = create_tween().set_parallel(true)
 	result_tween.tween_property(result_overlay, "modulate:a", 1.0, 0.6)
 	result_tween.tween_property(result_title, "scale", Vector2.ONE, 0.8).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
@@ -665,7 +687,7 @@ func _finish(won: bool) -> void:
 
 
 func _activate_emp() -> void:
-	if player.emp_cooldown > 0.0 or not player.spend("emp", 28.0, 30.0):
+	if player.emp_cooldown > 0.0 or not player.spend("emp", EMP_COST, 30.0):
 		return
 	player.emp_cooldown = 8.0
 	player.emp_timer = 1.2
@@ -699,7 +721,7 @@ func _hack_target() -> void:
 
 
 func _blink() -> void:
-	if player.blink_cooldown > 0.0 or not player.spend("blink", 30.0, 20.0):
+	if player.blink_cooldown > 0.0 or not player.spend("blink", BLINK_COST, 20.0):
 		return
 	var displacement := get_global_mouse_position() - player.global_position
 	if displacement.length() > 0.0:
@@ -830,11 +852,12 @@ func _panel_style() -> StyleBoxFlat:
 	return style
 
 
-func _add_button(parent: Node, title: String, action: Callable) -> void:
+func _add_button(parent: Node, title: String, action: Callable) -> Button:
 	var button := Button.new()
 	button.text = title
 	button.custom_minimum_size = Vector2(0, 44)
-	button.focus_mode = Control.FOCUS_ALL
+	if parent == hud or (test_panel != null and test_panel.is_ancestor_of(parent)):
+		button.focus_mode = Control.FOCUS_NONE
 	button.add_theme_color_override("font_color", Color("e5f8fa"))
 	button.add_theme_color_override("font_hover_color", Color.WHITE)
 	var style := _panel_style()
@@ -846,8 +869,42 @@ func _add_button(parent: Node, title: String, action: Callable) -> void:
 	hover.border_color = Color("77e4e8")
 	button.add_theme_stylebox_override("hover", hover)
 	button.add_theme_stylebox_override("focus", hover)
+	button.add_theme_stylebox_override("pressed", hover)
 	button.pressed.connect(action)
 	parent.add_child(button)
+	return button
+
+
+func _pause(enabled: bool) -> void:
+	get_tree().paused = enabled
+	pause_screen.visible = enabled
+	camera_dragging = false
+	map_dragging = false
+	if enabled:
+		resume.grab_focus()
+		test_panel.hide()
+		if player.jump_charging:
+			cancel_jump("paused")
+
+
+func _draw_menu() -> void:
+	var center := menu.size * Vector2(0.74, 0.42)
+	menu.draw_texture_rect(blast_texture, Rect2(center - Vector2(490, 490), Vector2(980, 980)), false, Color("14678588"))
+	for i in 260:
+		var at := Vector2(fposmod(i * 743.23, menu.size.x), fposmod(i * i * 17.37, menu.size.y))
+		menu.draw_circle(at, 1.5 if i % 11 == 0 else 0.8, Color("a5d8ed88"))
+	for radius in [222, 270, 366]:
+		menu.draw_arc(center, radius, 0, TAU, 180, Color("65cfeb44"), 1.0, true)
+	menu.draw_circle(center, 188, Color("a1ffff"), true, -1, true)
+	for i in 36:
+		menu.draw_circle(center + Vector2(i * 0.55, i * 0.8), 186 - i * 0.86, Color("40c6db").lerp(Color("071423"), pow(i / 35.0, 0.38)), true, -1, true)
+	for i in 3:
+		var angle := Time.get_ticks_msec() * 0.00012 + i * 2.1
+		var at := center + Vector2.from_angle(angle) * 270
+		var tint := Color("ffc46b") if i == 0 else Color("77e4e8")
+		menu.draw_arc(center, 270, angle - 0.35, angle, 32, tint, 2, true)
+		menu.draw_texture_rect(blast_texture, Rect2(at - Vector2(18, 18), Vector2(36, 36)), false, Color(tint, 0.45))
+		menu.draw_circle(at, 4, tint)
 
 func _build_ui() -> void:
 	var layer := CanvasLayer.new()
@@ -856,47 +913,68 @@ func _build_ui() -> void:
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(root)
-	menu = PanelContainer.new()
-	menu.set_anchors_preset(Control.PRESET_CENTER_LEFT)
-	menu.position = Vector2(58, -245)
-	menu.custom_minimum_size = Vector2(390, 0)
-	menu.add_theme_stylebox_override("panel", _panel_style())
+	menu = ColorRect.new()
+	menu.color = Color("040b16")
+	menu.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	menu.draw.connect(_draw_menu)
 	root.add_child(menu)
 	var menu_box := VBoxContainer.new()
-	menu_box.add_theme_constant_override("separation", 8)
+	menu_box.set_anchors_preset(Control.PRESET_CENTER_LEFT)
+	menu_box.position = Vector2(72, -288)
+	menu_box.custom_minimum_size.x = 410
+	menu_box.add_theme_constant_override("separation", 10)
 	menu.add_child(menu_box)
 	var title := Label.new()
-	title.text = "SOMALIA / SPACE PROGRAM"
-	title.add_theme_font_size_override("font_size", 26)
-	title.add_theme_color_override("font_color", Color("77e4e8"))
+	title.text = "SOMALIA\nSPACE PROGRAM"
+	title.add_theme_font_size_override("font_size", 42)
 	menu_box.add_child(title)
 	var subtitle := Label.new()
-	subtitle.text = "COMBAT SYSTEMS  /  MISSION SELECT\nChoose a mission or combat test range."
-	subtitle.add_theme_color_override("font_color", Color("b8d0da"))
+	subtitle.text = "SELECT OPERATION     /     UP / DOWN    +    ENTER"
+	subtitle.add_theme_color_override("font_color", Color("77e4e8"))
 	menu_box.add_child(subtitle)
-	menu_box.add_spacer(false)
-	for selected in STAGES:
-		_add_button(menu_box, selected, func() -> void: start_stage(selected))
+	var briefing := Label.new()
+	briefing.set_anchors_preset(Control.PRESET_CENTER)
+	briefing.position = Vector2(-56, 202)
+	briefing.size = Vector2(650, 96)
+	briefing.add_theme_stylebox_override("normal", _panel_style())
+	briefing.add_theme_font_size_override("font_size", 19)
+	menu.add_child(briefing)
+	var goals := [
+		"Destroy two raiders and jump from the extraction zone.",
+		"Balance thrust, shields and fire to avoid overheating.",
+		"Coast past the sentries and cut their command link.",
+		"Try six weapons against three stationary ships.",
+		"Break missile guidance with an EMP burst.",
+		"Close to 350 m and disable an enemy module.",
+		"Destroy the generator to escape folded space.",
+		"Strike three batteries from beyond their 3 km range."
+	]
+	for index in STAGES.size():
+		var selected: String = STAGES[index]
+		var button := _add_button(menu_box, "  %02d      %s" % [index + 1, selected], func() -> void: start_stage(selected))
+		button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		button.mouse_entered.connect(button.grab_focus)
+		button.focus_entered.connect(func() -> void:
+			briefing.text = "OP   /   %02d      %s\n%s" % [index + 1, selected.to_upper(), goals[index]])
+		if index == 0:
+			first_stage = button
 
 	hud = Control.new()
 	hud.set_anchors_preset(Control.PRESET_FULL_RECT)
 	hud.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(hud)
-	view_button = Button.new()
-	view_button.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	view_button.position = Vector2(-630, 14)
-	view_button.size = Vector2(300, 44)
-	view_button.focus_mode = Control.FOCUS_ALL
-	view_button.pressed.connect(func() -> void: set_free_camera(not free_camera))
-	hud.add_child(view_button)
-	var tests_button := Button.new()
-	tests_button.text = "Test controls [F1]"
-	tests_button.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	tests_button.position = Vector2(-316, 14)
-	tests_button.size = Vector2(300, 44)
-	tests_button.focus_mode = Control.FOCUS_ALL
-	tests_button.pressed.connect(func() -> void: test_panel.visible = not test_panel.visible)
-	hud.add_child(tests_button)
+	view_button = _add_button(hud, "", func() -> void: set_free_camera(not free_camera))
+	var tests_button := _add_button(hud, "Test controls [F1]", func() -> void: test_panel.visible = not test_panel.visible)
+	var pause := _add_button(hud, "Pause  [Esc]", _pause.bind(true))
+	var right := -16
+	var widths := {pause: 146, tests_button: 166, view_button: 248}
+	for button: Button in widths:
+		button.set_anchors_preset(Control.PRESET_TOP_RIGHT)
+		button.offset_right = right
+		button.offset_left = right - widths[button]
+		button.offset_top = 14
+		button.offset_bottom = 58
+		right = int(button.offset_left) - 12
 	var bottom := PanelContainer.new()
 	bottom.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
 	bottom.position = Vector2(16, -112)
@@ -904,7 +982,7 @@ func _build_ui() -> void:
 	bottom.add_theme_stylebox_override("panel", _panel_style())
 	hud.add_child(bottom)
 	instructions = Label.new()
-	instructions.text = "FLIGHT   W/S thrust/brake  ·  A/D turn  ·  LMB fire  ·  1–6 weapon\nSYSTEMS   Q shield  ·  F stealth  ·  O/P/I sensors  ·  E EMP  ·  R HACK  ·  TAB module\nNAVIGATION   SHIFT blink  ·  SPACE jump (5s idle)  ·  V view  ·  WHEEL zoom  ·  RMB drag  ·  ESC menu"
+	instructions.text = "FLIGHT   W/S thrust/brake  ·  A/D turn  ·  LMB fire  ·  1–6 weapon\nSYSTEMS   Q shield  ·  F stealth  ·  O/P/I sensors  ·  E EMP  ·  R HACK  ·  TAB module\nNAVIGATION   SHIFT blink  ·  SPACE jump (5s idle)  ·  V view  ·  WHEEL zoom  ·  RMB drag  ·  ESC pause"
 	instructions.add_theme_font_size_override("font_size", 14)
 	instructions.add_theme_color_override("font_color", Color("d4e5eb"))
 	bottom.add_child(instructions)
@@ -973,7 +1051,34 @@ func _build_ui() -> void:
 	result_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	result_hint.add_theme_font_size_override("font_size", 16)
 	result_hint.add_theme_color_override("font_color", Color("a7bfca"))
+	result_box.add_child(result_title)
 	result_box.add_child(result_hint)
+	_add_button(result_box, "Retry   [Enter]", func() -> void: start_stage(stage))
+	_add_button(result_box, "Mission select   [Esc]", show_menu)
+
+	pause_screen = ColorRect.new()
+	pause_screen.color = Color("030a14df")
+	pause_screen.process_mode = Node.PROCESS_MODE_ALWAYS
+	pause_screen.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.add_child(pause_screen)
+	var options := VBoxContainer.new()
+	options.set_anchors_preset(Control.PRESET_CENTER)
+	options.position = Vector2(-170, -120)
+	options.custom_minimum_size.x = 340
+	options.add_theme_constant_override("separation", 12)
+	pause_screen.add_child(options)
+	var heading := Label.new()
+	heading.text = "PAUSED"
+	heading.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	heading.add_theme_font_size_override("font_size", 38)
+	options.add_child(heading)
+	resume = _add_button(options, "Resume   [Esc]", _pause.bind(false))
+	resume.shortcut = Shortcut.new()
+	var escape := InputEventKey.new()
+	escape.keycode = KEY_ESCAPE
+	resume.shortcut.events = [escape]
+	_add_button(options, "Restart", func() -> void: start_stage(stage))
+	_add_button(options, "Mission select", show_menu)
 
 
 func _test_toggle_stealth() -> void:
@@ -1009,7 +1114,22 @@ func _test_target_emp() -> void:
 
 func _update_hud() -> void:
 	view_button.text = "%s VIEW  ·  %d%%  [V]" % ["FREE" if free_camera else "FOLLOW", roundi(camera.zoom.x * 100.0)]
-	objective_label.visible = stage == "Sensors & Stealth"
+	objective_label.visible = true
+	if stage == "Mission":
+		var left := _enemies_left()
+		if left:
+			objective_label.text = "INTERCEPT   /   Raiders remaining   %d" % left
+		elif player.position.distance_to(extraction) <= 150:
+			objective_label.text = "EXTRACT   /   SPACE to jump   ·   Stay idle for 5s"
+		else:
+			objective_label.text = "EXTRACT   /   Reach the beacon"
+		return
+	if stage == "Warp Arena":
+		objective_label.text = "WARP   /   Destroy the generator" if is_instance_valid(generator) else "WARP   /   SPACE to jump"
+		return
+	if stage != "Sensors & Stealth":
+		objective_label.text = "%s   /   %d hostiles" % [stage.to_upper(), _enemies_left()]
+		return
 	match stealth_phase:
 		"escape":
 			objective_label.text = "01 / SILENT EXIT   ·   Stealth + cold coasting beyond the perimeter"
@@ -1020,6 +1140,8 @@ func _update_hud() -> void:
 
 
 func _draw() -> void:
+	if state == "menu":
+		return
 	var grid_color := Color("184452")
 	var half_view := get_viewport_rect().size / camera.zoom * 0.5 + Vector2(100, 100)
 	var top_left := camera.global_position - half_view
@@ -1033,6 +1155,12 @@ func _draw() -> void:
 		for y in range(int(floor(top_left.y / spacing)) * spacing, int(bottom_right.y) + spacing, spacing):
 			if spacing == 500 or posmod(y, 500) != 0:
 				draw_line(Vector2(top_left.x, y), Vector2(bottom_right.x, y), grid_color, 1.0 / camera.zoom.x, true)
+	# Distant stars move more slowly than the tactical grid.
+	draw_set_transform(camera.position, 0, Vector2.ONE / camera.zoom)
+	for i in 220:
+		var point := Vector2(i * 743.23, i * i * 17.37) - camera.position * 0.035
+		draw_circle(point.posmodv(get_viewport_rect().size) - get_viewport_rect().size * 0.5, 1.0, Color("62879b88"))
+	draw_set_transform(Vector2.ZERO)
 	for i in 85:
 		var point := Vector2(sin(float(i) * 42.17) * 2100.0, cos(float(i) * 17.31) * 1800.0)
 		for at in visible_positions(point):
@@ -1051,11 +1179,19 @@ func _draw() -> void:
 	if state != "playing" or not is_instance_valid(player):
 		_draw_effects()
 		return
-	if stage == "Mission" and _enemies_left() == 0:
-		draw_arc(extraction, 75.0, 0.0, TAU, 64, Color("71e8d9"), 3.0)
+	if extraction_active():
+		draw_circle(extraction, 150, Color("71e8d912"))
+		draw_arc(extraction, fmod(elapsed * 65, 150), 0, TAU, 64, Color("71e8d966"), 2, true)
+		draw_arc(extraction, 150.0, 0.0, TAU, 64, Color("71e8d9"), 3.0)
 		draw_line(extraction + Vector2(-15, 0), extraction + Vector2(15, 0), Color("71e8d9"), 2.0)
 	if stage == "Sensors & Stealth" and stealth_phase == "escape":
 		draw_arc(stealth_center, STEALTH_EXIT_RADIUS, 0.0, TAU, 128, Color("62e7e244"), 2.0, true)
+	if player.jump_charging:
+		var progress := player.jump_charge / JUMP_DURATION
+		_draw_blast_cloud(player.position, 90, Color(0.3, 0.8, 1, progress * 0.6))
+		for i in 3:
+			var angle := elapsed * 3 + TAU * i / 3
+			draw_arc(player.position, 115 - progress * 80, angle, angle + 1.6, 32, Color("78dfff"), 2, true)
 	if player.has_radar and player.module_ready("radar"):
 		draw_arc(player.global_position, player.radar_radius, 0.0, TAU, 96, Color("225969"), 1.0)
 	if player.has_ir and player.module_ready("ir"):

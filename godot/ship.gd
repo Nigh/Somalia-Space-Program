@@ -23,6 +23,7 @@ var thrust_input := 0.0
 var turn_input := 0.0
 var brake_input := false
 var fire_input := false
+var hit_time := 0.0
 var cooldowns: Dictionary = {}
 var pulse_remaining := 0
 var pulse_timer := 0.0
@@ -83,6 +84,7 @@ func _physics_process(delta: float) -> void:
 		disabled[key] -= delta
 		if disabled[key] <= 0.0:
 			disabled.erase(key)
+	hit_time = maxf(0.0, hit_time - delta)
 	emp_timer = maxf(0.0, emp_timer - delta)
 	hack_timer = maxf(0.0, hack_timer - delta)
 	if hack_timer <= 0.0:
@@ -161,6 +163,7 @@ func take_damage(amount: float, kind: String) -> void:
 	if kind == "kinetic":
 		amount *= 1.0 - hull_resistance
 	hp -= amount
+	hit_time = 0.18
 	game.play_sound("hit")
 	if hp <= 0.0:
 		destroyed.emit(self)
@@ -218,6 +221,9 @@ func _draw_ship() -> void:
 		color = Color("617c89")
 	if stealth_on:
 		color.a = 0.45
+	if hit_time > 0.0:
+		color = color.lerp(Color.WHITE, hit_time / 0.18)
+		draw_arc(Vector2.ZERO, 40 - hit_time * 90, 0, TAU, 40, Color(color, hit_time * 4), 2, true)
 	if network_shielded:
 		draw_arc(Vector2.ZERO, 31.0, 0.0, TAU, 48, Color("ac98e6"), 2.0, true)
 	if shield_on:
